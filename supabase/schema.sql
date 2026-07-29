@@ -23,12 +23,15 @@ alter table sessions enable row level security;
 alter table players enable row level security;
 
 -- This app has no login: anyone with the public anon key can read/write.
--- That matches the "no login required, anyone can join" requirement.
+-- That matches the "no login required, anyone can join/create/cancel" requirement.
 create policy "Public read sessions" on sessions
   for select using (true);
 
 create policy "Public insert sessions" on sessions
   for insert with check (true);
+
+create policy "Public delete sessions" on sessions
+  for delete using (true);
 
 create policy "Public read players" on players
   for select using (true);
