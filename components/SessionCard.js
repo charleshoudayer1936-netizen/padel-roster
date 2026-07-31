@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { supabase } from "../lib/supabaseClient";
 
 function formatDate(dateStr) {
   const d = new Date(dateStr + "T00:00:00");
@@ -18,10 +19,8 @@ function formatTime(timeStr) {
   return d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
 }
 
-export default function SessionCard({ session, onChange }) {
-  const [busySlot, setBusySlot] = useState(null);
-  const [nameDraft, setNameDraft] = useState("");
-  const [activeSlot, setActiveSlot] = useState(null);
+export default function SessionCard({ session, currentUserId, onChange }) {
+  const [busyKey, setBusyKey] = useState(null); // "slot-1", "waitlist-2", "waitlist-join"
   const [error, setError] = useState(null);
   const [confirmingCancel, setConfirmingCancel] = useState(false);
   const [cancelling, setCancelling] = useState(false);
@@ -30,49 +29,43 @@ export default function SessionCard({ session, onChange }) {
     const player = session.players.find((p) => p.slot_number === slotNumber);
     return { slotNumber, player };
   });
+  const waitlist = [1, 2, 3].map((position) => {
+    const player = session.waitlist.find((p) => p.waitlist_position === position);
+    return { position, player };
+  });
 
   const filledCount = session.players.length;
   const isFull = filledCount >= 4;
 
-  async function join(slotNumber) {
-    if (!nameDraft.trim()) return;
-    setBusySlot(slotNumber);
+  async function joinSlot(slotNumber) {
+    const key = `slot-${slotNumber}`;
+    setBusyKey(key);
     setError(null);
-    try {
-      const res = await fetch("/api/sessions/join", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sessionId: session.id, slotNumber, name: nameDraft }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Could not join.");
-      setNameDraft("");
-      setActiveSlot(null);
-      onChange();
-    } catch (e) {
-      setError(e.message);
-    } finally {
-      setBusySlot(null);
-    }
+    const { error } = await supabase.rpc("join_slot", {
+      p_session_id: session.id,
+      p_slot_number: slotNumber,
+    });
+    if (error) setError(error.message);
+    else onChange();
+    setBusyKey(null);
   }
 
-  async function leave(playerId, slotNumber) {
-    setBusySlot(slotNumber);
+  async function joinWaitlist() {
+    setBusyKey("waitlist-join");
     setError(null);
-    try {
-      const res = await fetch("/api/sessions/leave", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ playerId }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Could not leave.");
-      onChange();
-    } catch (e) {
-      setError(e.message);
-    } finally {
-      setBusySlot(null);
-    }
+    const { error } = await supabase.rpc("join_waitlist", { p_session_id: session.id });
+    if (error) setError(error.message);
+    else onChange();
+    setBusyKey(null);
+  }
+
+  async function leave(playerId, key) {
+    setBusyKey(key);
+    setError(null);
+    const { error } = await supabase.rpc("leave_position", { p_player_id: playerId });
+    if (error) setError(error.message);
+    else onChange();
+    setBusyKey(null);
   }
 
   async function cancelSession() {
@@ -92,6 +85,25 @@ export default function SessionCard({ session, onChange }) {
       setCancelling(false);
       setConfirmingCancel(false);
     }
+  }
+
+  function renderPlayerChip(player, key) {
+    const isMine = player.user_id === currentUserId;
+    const isBusy = busyKey === key;
+    return (
+      <button
+        key={key}
+        disabled={isBusy || !isMine}
+        onClick={() => isMine && leave(player.id, key)}
+        title={isMine ? "Tap to cancel your booking" : `${player.name} — only they can cancel this`}
+        className={`flex items-center justify-center gap-1 truncate rounded-lg px-3 py-2 text-sm font-medium text-white disabled:opacity-90 ${
+          isMine ? "bg-court" : "bg-gray-400"
+        }`}
+      >
+        {isBusy ? "…" : player.name}
+        {!isMine && <span className="text-xs">🔒</span>}
+      </button>
+    );
   }
 
   return (
@@ -148,67 +160,61 @@ export default function SessionCard({ session, onChange }) {
           </div>
         </div>
       ) : (
-        <div className="grid grid-cols-2 gap-2">
-          {slots.map(({ slotNumber, player }) => {
-            const isBusy = busySlot === slotNumber;
-            if (player) {
+        <>
+          <div className="grid grid-cols-2 gap-2">
+            {slots.map(({ slotNumber, player }) => {
+              const key = `slot-${slotNumber}`;
+              const isBusy = busyKey === key;
+
+              if (player) return renderPlayerChip(player, key);
+
               return (
                 <button
-                  key={slotNumber}
+                  key={key}
                   disabled={isBusy}
-                  onClick={() => leave(player.id, slotNumber)}
-                  className="truncate rounded-lg bg-court px-3 py-2 text-sm font-medium text-white disabled:opacity-60"
-                  title="Tap to remove yourself"
+                  onClick={() => joinSlot(slotNumber)}
+                  className="rounded-lg border border-dashed border-gray-300 px-3 py-2 text-sm text-gray-400 hover:border-court hover:text-court disabled:opacity-60"
                 >
-                  {isBusy ? "…" : player.name}
+                  {isBusy ? "…" : "Join"}
                 </button>
               );
-            }
+            })}
+          </div>
 
-            if (activeSlot === slotNumber) {
-              return (
-                <form
-                  key={slotNumber}
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    join(slotNumber);
-                  }}
-                  className="col-span-1 flex gap-1"
-                >
-                  <input
-                    autoFocus
-                    value={nameDraft}
-                    onChange={(e) => setNameDraft(e.target.value)}
-                    placeholder="Your name"
-                    maxLength={40}
-                    className="w-full min-w-0 rounded-lg border border-gray-300 px-2 py-2 text-sm"
-                  />
-                  <button
-                    type="submit"
-                    disabled={isBusy}
-                    className="shrink-0 rounded-lg bg-court px-2 py-2 text-xs font-semibold text-white disabled:opacity-60"
-                  >
-                    {isBusy ? "…" : "Join"}
-                  </button>
-                </form>
-              );
-            }
+          {isFull && (
+            <div className="mt-3 border-t border-gray-100 pt-3">
+              <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-gray-400">
+                Waitlist
+              </p>
+              <div className="grid grid-cols-2 gap-2">
+                {waitlist.map(({ position, player }) => {
+                  const key = `waitlist-${position}`;
+                  const isBusy = busyKey === key;
 
-            return (
-              <button
-                key={slotNumber}
-                onClick={() => {
-                  setActiveSlot(slotNumber);
-                  setNameDraft("");
-                  setError(null);
-                }}
-                className="rounded-lg border border-dashed border-gray-300 px-3 py-2 text-sm text-gray-400 hover:border-court hover:text-court"
-              >
-                Empty slot
-              </button>
-            );
-          })}
-        </div>
+                  if (player) return renderPlayerChip(player, key);
+
+                  const isNextOpen =
+                    !player && waitlist.slice(0, position - 1).every((w) => w.player);
+
+                  return (
+                    <button
+                      key={key}
+                      disabled={!isNextOpen || busyKey === "waitlist-join"}
+                      onClick={() => isNextOpen && joinWaitlist()}
+                      className={`rounded-lg border border-dashed px-3 py-2 text-sm ${
+                        isNextOpen
+                          ? "border-gray-300 text-gray-400 hover:border-court hover:text-court"
+                          : "border-gray-100 text-gray-200"
+                      }`}
+                    >
+                      {isNextOpen && busyKey === "waitlist-join" ? "…" : "Join waitlist"}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </>
       )}
     </div>
   );

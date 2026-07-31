@@ -12,18 +12,26 @@ export async function GET() {
     return NextResponse.json({ error: sessionsError.message }, { status: 500 });
   }
 
+  // Note: email is intentionally not selected here — it's only used
+  // server-side (for reminders) and shouldn't be exposed to every visitor.
   const { data: players, error: playersError } = await supabase
     .from("players")
-    .select("*");
+    .select("id, session_id, slot_number, waitlist_position, name, user_id");
 
   if (playersError) {
     return NextResponse.json({ error: playersError.message }, { status: 500 });
   }
 
-  const withPlayers = sessions.map((s) => ({
-    ...s,
-    players: players.filter((p) => p.session_id === s.id),
-  }));
+  const withPlayers = sessions.map((s) => {
+    const sessionPlayers = players.filter((p) => p.session_id === s.id);
+    return {
+      ...s,
+      players: sessionPlayers.filter((p) => p.slot_number !== null),
+      waitlist: sessionPlayers
+        .filter((p) => p.waitlist_position !== null)
+        .sort((a, b) => a.waitlist_position - b.waitlist_position),
+    };
+  });
 
   return NextResponse.json({ sessions: withPlayers });
 }
@@ -49,5 +57,5 @@ export async function POST(request) {
     return NextResponse.json({ error: error.message }, { status: 500 });
   }
 
-  return NextResponse.json({ session: { ...data, players: [] } });
+  return NextResponse.json({ session: { ...data, players: [], waitlist: [] } });
 }

@@ -10,6 +10,8 @@ export async function POST(request) {
   }
 
   // Players in this session are removed automatically via ON DELETE CASCADE.
+  // Cancelling a whole session stays open to anyone, unlike cancelling a
+  // single booking (which requires the owner token).
   const { error } = await supabase.from("sessions").delete().eq("id", sessionId);
 
   if (error) {
