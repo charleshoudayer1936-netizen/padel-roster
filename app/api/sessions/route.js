@@ -1,5 +1,8 @@
-import { NextResponse } from "next/server";
+﻿import { NextResponse } from "next/server";
 import { supabase } from "../../../lib/supabaseClient";
+
+export const dynamic = "force-dynamic";
+export const revalidate = 0;
 
 export async function GET() {
   const { data: sessions, error: sessionsError } = await supabase
@@ -12,6 +15,7 @@ export async function GET() {
     return NextResponse.json({ error: sessionsError.message }, { status: 500 });
   }
 
+  // email is intentionally not selected — server-only, used for reminders.
   const { data: players, error: playersError } = await supabase
     .from("players")
     .select("id, session_id, slot_number, waitlist_position, name, user_id");
