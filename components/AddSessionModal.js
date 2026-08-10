@@ -3,6 +3,8 @@
 import { useState } from "react";
 import { supabase } from "../lib/supabaseClient";
 
+const COURT_OPTIONS = ["Court 1", "Court 2", "Court 3", "Court 4", "Court 5"];
+
 export default function AddSessionModal({ onClose, onCreated }) {
   const [date, setDate] = useState("");
   const [time, setTime] = useState("");
@@ -66,16 +68,23 @@ export default function AddSessionModal({ onClose, onCreated }) {
           </div>
           <div>
             <label className="mb-1 block text-sm font-medium text-gray-700">
-              Location <span className="text-gray-400">(optional)</span>
+              Court
             </label>
-            <input
-              type="text"
+            <select
               value={location}
               onChange={(e) => setLocation(e.target.value)}
-              placeholder="e.g. Riverside Padel Club"
-              maxLength={80}
-              className="w-full rounded-lg border border-gray-300 px-3 py-2"
-            />
+              className="w-full rounded-lg border border-gray-300 px-3 py-2 bg-white"
+              required
+            >
+              <option value="" disabled>
+                Select a court
+              </option>
+              {COURT_OPTIONS.map((court) => (
+                <option key={court} value={court}>
+                  {court}
+                </option>
+              ))}
+            </select>
           </div>
           <div>
             <label className="mb-1 block text-sm font-medium text-gray-700">
