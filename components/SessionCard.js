@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 
 import { useState } from "react";
 import { supabase } from "../lib/supabaseClient";
@@ -19,8 +19,13 @@ function formatTime(timeStr) {
   return d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
 }
 
+function formatPrice(price) {
+  const n = Number(price);
+  return `£${n % 1 === 0 ? n.toFixed(0) : n.toFixed(2)}pp`;
+}
+
 export default function SessionCard({ session, currentUserId, onChange }) {
-  const [busyKey, setBusyKey] = useState(null); // "slot-1", "waitlist-2", "waitlist-join"
+  const [busyKey, setBusyKey] = useState(null);
   const [error, setError] = useState(null);
   const [confirmingCancel, setConfirmingCancel] = useState(false);
   const [cancelling, setCancelling] = useState(false);
@@ -29,13 +34,23 @@ export default function SessionCard({ session, currentUserId, onChange }) {
     const player = session.players.find((p) => p.slot_number === slotNumber);
     return { slotNumber, player };
   });
-  const waitlist = [1, 2, 3].map((position) => {
+  const waitlist = [1, 2, 3, 4].map((position) => {
     const player = session.waitlist.find((p) => p.waitlist_position === position);
     return { position, player };
   });
 
   const filledCount = session.players.length;
   const isFull = filledCount >= 4;
+  const firstWaitlisted = session.waitlist.find((p) => p.waitlist_position === 1);
+  const hasOpenSlot = filledCount < 4;
+
+  function notifyCancellation(cancelledName) {
+    fetch("/api/sessions/notify-cancellation", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId: session.id, cancelledName }),
+    }).catch(() => {});
+  }
 
   async function joinSlot(slotNumber) {
     const key = `slot-${slotNumber}`;
@@ -59,10 +74,23 @@ export default function SessionCard({ session, currentUserId, onChange }) {
     setBusyKey(null);
   }
 
-  async function leave(playerId, key) {
+  async function leave(player, key) {
     setBusyKey(key);
     setError(null);
-    const { error } = await supabase.rpc("leave_position", { p_player_id: playerId });
+    const { error } = await supabase.rpc("leave_position", { p_player_id: player.id });
+    if (error) {
+      setError(error.message);
+    } else {
+      notifyCancellation(player.name);
+      onChange();
+    }
+    setBusyKey(null);
+  }
+
+  async function promoteFromWaitlist() {
+    setBusyKey("promote");
+    setError(null);
+    const { error } = await supabase.rpc("promote_from_waitlist", { p_session_id: session.id });
     if (error) setError(error.message);
     else onChange();
     setBusyKey(null);
@@ -94,7 +122,7 @@ export default function SessionCard({ session, currentUserId, onChange }) {
       <button
         key={key}
         disabled={isBusy || !isMine}
-        onClick={() => isMine && leave(player.id, key)}
+        onClick={() => isMine && leave(player, key)}
         title={isMine ? "Tap to cancel your booking" : `${player.name} — only they can cancel this`}
         className={`flex items-center justify-center gap-1 truncate rounded-lg px-3 py-2 text-sm font-medium text-white disabled:opacity-90 ${
           isMine ? "bg-court" : "bg-gray-400"
@@ -114,6 +142,11 @@ export default function SessionCard({ session, currentUserId, onChange }) {
           <p className="text-sm text-gray-500">
             {formatTime(session.time)}
             {session.location ? ` · ${session.location}` : ""}
+          </p>
+          <p className="mt-0.5 text-xs text-gray-400">
+            {session.created_by_name && <>Booked by {session.created_by_name}</>}
+            {session.created_by_name && session.price_per_player != null && " · "}
+            {session.price_per_player != null && formatPrice(session.price_per_player)}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -161,6 +194,21 @@ export default function SessionCard({ session, currentUserId, onChange }) {
         </div>
       ) : (
         <>
+          {hasOpenSlot && firstWaitlisted && (
+            <div className="mb-3 flex items-center justify-between rounded-lg bg-amber-50 px-3 py-2 text-sm">
+              <span className="text-amber-800">
+                🎾 <strong>{firstWaitlisted.name}</strong> is next on the waitlist
+              </span>
+              <button
+                onClick={promoteFromWaitlist}
+                disabled={busyKey === "promote"}
+                className="rounded-lg bg-amber-600 px-2.5 py-1 text-xs font-semibold text-white disabled:opacity-60"
+              >
+                {busyKey === "promote" ? "…" : "Add them in"}
+              </button>
+            </div>
+          )}
+
           <div className="grid grid-cols-2 gap-2">
             {slots.map(({ slotNumber, player }) => {
               const key = `slot-${slotNumber}`;
