@@ -4,7 +4,7 @@ import { supabase } from "../../../lib/supabaseClient";
 export async function GET() {
   const { data: sessions, error: sessionsError } = await supabase
     .from("sessions")
-    .select("*")
+    .select("id, date, time, location, price_per_player, created_by, created_by_name")
     .order("date", { ascending: true })
     .order("time", { ascending: true });
 
@@ -12,8 +12,6 @@ export async function GET() {
     return NextResponse.json({ error: sessionsError.message }, { status: 500 });
   }
 
-  // Note: email is intentionally not selected here — it's only used
-  // server-side (for reminders) and shouldn't be exposed to every visitor.
   const { data: players, error: playersError } = await supabase
     .from("players")
     .select("id, session_id, slot_number, waitlist_position, name, user_id");
@@ -34,28 +32,4 @@ export async function GET() {
   });
 
   return NextResponse.json({ sessions: withPlayers });
-}
-
-export async function POST(request) {
-  const body = await request.json();
-  const { date, time, location } = body;
-
-  if (!date || !time) {
-    return NextResponse.json(
-      { error: "Date and time are required." },
-      { status: 400 }
-    );
-  }
-
-  const { data, error } = await supabase
-    .from("sessions")
-    .insert({ date, time, location: location || null })
-    .select()
-    .single();
-
-  if (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
-  }
-
-  return NextResponse.json({ session: { ...data, players: [], waitlist: [] } });
 }

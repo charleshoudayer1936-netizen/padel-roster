@@ -1,16 +1,16 @@
 -- Padel Roster schema (full, current state)
--- This reflects what's actually live on the project behind
--- padel-roster.vercel.app. It's for reference / disaster recovery — the
--- live database was updated directly via migrations, not by running this
--- file. If you ever need to rebuild from scratch on a fresh Supabase
--- project, run this whole file once in the SQL Editor after enabling the
--- Email auth provider (on by default for new projects).
+-- Reflects what's live on the project behind padel-roster.vercel.app.
+-- Applied via direct migrations, not by running this file — kept here for
+-- reference / disaster recovery on a fresh Supabase project.
 
 create table if not exists sessions (
   id uuid primary key default gen_random_uuid(),
   date date not null,
   time time not null,
   location text,
+  price_per_player numeric(6,2),
+  created_by uuid references auth.users(id) on delete set null,
+  created_by_name text,
   created_at timestamptz not null default now()
 );
 
@@ -27,7 +27,7 @@ create table if not exists players (
   constraint players_slot_number_check
     check (slot_number is null or (slot_number >= 1 and slot_number <= 4)),
   constraint players_waitlist_position_check
-    check (waitlist_position is null or (waitlist_position >= 1 and waitlist_position <= 3)),
+    check (waitlist_position is null or (waitlist_position >= 1 and waitlist_position <= 4)),
   constraint players_position_type_check
     check ( (slot_number is not null and waitlist_position is null)
          or (slot_number is null and waitlist_position is not null) )
@@ -41,19 +41,10 @@ create unique index if not exists players_session_waitlist_unique
 alter table sessions enable row level security;
 alter table players enable row level security;
 
--- Sessions: open to any logged-in user — creating and cancelling a whole
--- session doesn't require proving you created it (the group trusts each
--- other for that). The app itself gates all access behind login.
 create policy "Public read sessions" on sessions for select using (true);
 create policy "Public insert sessions" on sessions for insert with check (true);
 create policy "Public delete sessions" on sessions for delete using (true);
 
--- Players: readable by anyone with the anon key (minus email, revoked
--- below), but there is deliberately NO general insert or delete policy.
--- Booking and cancelling only happen through the security-definer
--- functions below, which check auth.uid() themselves — that's what
--- guarantees only the account that booked a slot can cancel it, from any
--- device, as long as they log back in with the same email/password.
 create policy "Public read players" on players for select using (true);
 create policy "Authenticated users can insert own booking" on players
   for insert with check (auth.uid() = user_id);
@@ -63,11 +54,32 @@ revoke select (email) on players from anon, authenticated;
 alter publication supabase_realtime add table sessions;
 alter publication supabase_realtime add table players;
 
--- RPC functions -----------------------------------------------------------
--- join_slot / join_waitlist / leave_position pull the caller's identity
--- from auth.uid() — the browser's Supabase Auth session — rather than
--- trusting any client-supplied id. Only the `authenticated` Postgres role
--- may call them (see the explicit grants/revokes at the bottom).
+-- Auto-stamp "who booked this session" using the caller's Supabase Auth
+-- identity. Requires sessions to be inserted from an authenticated client
+-- (the app does this directly from the browser, not via a server route).
+create or replace function set_session_creator() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if new.created_by is null then
+    new.created_by := auth.uid();
+  end if;
+  if new.created_by_name is null and new.created_by is not null then
+    select coalesce(nullif(trim(raw_user_meta_data->>'display_name'), ''), split_part(email,'@',1))
+    into new.created_by_name
+    from auth.users where id = new.created_by;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists set_session_creator_trigger on sessions;
+create trigger set_session_creator_trigger
+before insert on sessions
+for each row execute function set_session_creator();
+
+revoke all on function set_session_creator() from public, anon, authenticated;
+
+-- Booking functions ---------------------------------------------------------
 
 create or replace function join_slot(p_session_id uuid, p_slot_number int) returns players
 language plpgsql security definer set search_path = public as $$
@@ -109,7 +121,7 @@ begin
 
   select coalesce(max(waitlist_position), 0) + 1 into v_next
   from players where session_id = p_session_id and waitlist_position is not null;
-  if v_next > 3 then raise exception 'The waitlist is full.'; end if;
+  if v_next > 4 then raise exception 'The waitlist is full.'; end if;
 
   insert into players (session_id, waitlist_position, name, email, user_id)
   values (p_session_id, v_next, v_name, v_email, v_uid)
@@ -120,11 +132,13 @@ exception when unique_violation then
 end;
 $$;
 
+-- Cancelling a booking no longer auto-promotes anyone — that's now the
+-- separate, manual promote_from_waitlist() action below.
 create or replace function leave_position(p_player_id uuid) returns void
 language plpgsql security definer set search_path = public as $$
 declare
   v_uid uuid := auth.uid();
-  v_row players; v_next_waitlist players;
+  v_row players;
 begin
   if v_uid is null then raise exception 'You must be signed in to cancel a booking.'; end if;
 
@@ -135,22 +149,46 @@ begin
   end if;
 
   delete from players where id = p_player_id;
-
-  if v_row.slot_number is not null then
-    select * into v_next_waitlist from players
-    where session_id = v_row.session_id and waitlist_position = 1 limit 1;
-    if v_next_waitlist.id is not null then
-      update players set slot_number = v_row.slot_number, waitlist_position = null, reminder_sent_at = null
-      where id = v_next_waitlist.id;
-      update players set waitlist_position = waitlist_position - 1
-      where session_id = v_row.session_id and waitlist_position is not null and waitlist_position > 1;
-    end if;
-  end if;
 end;
 $$;
 
--- Reminder functions: only ever called from the cron route using the
--- service role key (never from the browser), since they read raw emails.
+-- Any signed-in member can trigger this — moves the first waitlisted person
+-- into the lowest-numbered open slot.
+create or replace function promote_from_waitlist(p_session_id uuid) returns players
+language plpgsql security definer set search_path = public as $$
+declare
+  v_uid uuid := auth.uid();
+  v_open_slot int;
+  v_waitlisted players;
+  v_row players;
+begin
+  if v_uid is null then raise exception 'You must be signed in to do that.'; end if;
+
+  select min(s) into v_open_slot
+  from generate_series(1,4) s
+  where s not in (select slot_number from players where session_id = p_session_id and slot_number is not null);
+
+  if v_open_slot is null then raise exception 'This session is already full.'; end if;
+
+  select * into v_waitlisted from players
+  where session_id = p_session_id and waitlist_position = 1 limit 1;
+
+  if v_waitlisted.id is null then raise exception 'There is no one on the waitlist.'; end if;
+
+  update players
+  set slot_number = v_open_slot, waitlist_position = null, reminder_sent_at = null
+  where id = v_waitlisted.id
+  returning * into v_row;
+
+  update players set waitlist_position = waitlist_position - 1
+  where session_id = p_session_id and waitlist_position is not null and waitlist_position > 1;
+
+  return v_row;
+end;
+$$;
+
+-- Reminder functions: only ever called from server routes using the service
+-- role key (never from the browser), since they read raw emails.
 create or replace function get_upcoming_reminders(p_target_date date)
 returns table (
   player_id uuid, player_name text, player_email text,
@@ -171,9 +209,11 @@ $$;
 revoke execute on function join_slot(uuid,int) from public;
 revoke execute on function join_waitlist(uuid) from public;
 revoke execute on function leave_position(uuid) from public;
+revoke all on function promote_from_waitlist(uuid) from public, anon;
 grant execute on function join_slot(uuid,int) to authenticated;
 grant execute on function join_waitlist(uuid) to authenticated;
 grant execute on function leave_position(uuid) to authenticated;
+grant execute on function promote_from_waitlist(uuid) to authenticated;
 
 revoke all on function get_upcoming_reminders(date) from public, anon, authenticated;
 revoke all on function mark_reminder_sent(uuid) from public, anon, authenticated;
